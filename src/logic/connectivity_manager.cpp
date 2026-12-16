@@ -1029,6 +1029,23 @@ void connectivity_manager_update() {
     refresh_status_icons();
 }
 
+void connectivity_manager_request_reconnect(const char *reason) {
+    if (!g_manager_initialized || g_config.wifi_profile_count == 0) {
+        return;
+    }
+
+    Serial.printf("[WIFI] Reconnect requested: %s\n", reason ? reason : "unspecified");
+    // Transition out of CONNECTED/CONNECTING first so the async DISCONNECTED
+    // event does not rotate to another profile or count as a boot failure.
+    g_wifi_attempt_active = false;
+    g_wifi_state = WiFiState::FAILED;
+    g_wifi_rssi = 0;
+    refresh_status_icons();
+
+    WiFi.disconnect(false, false);
+    schedule_wifi_retry(500);
+}
+
 bool connectivity_manager_set_softap_enabled(bool enable, bool show_popup) {
     if (!g_manager_initialized) {
         connectivity_manager_init();

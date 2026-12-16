@@ -6,6 +6,7 @@
 void connectivity_manager_init();
 void connectivity_manager_on_main_screen_enter();
 void connectivity_manager_update();
+void connectivity_manager_request_reconnect(const char *reason);
 
 bool connectivity_manager_set_softap_enabled(bool enable, bool show_popup = false);
 bool connectivity_manager_is_softap_enabled();

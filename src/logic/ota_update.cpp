@@ -13,9 +13,16 @@
 #include <ArduinoJson.h>
 #include <mbedtls/sha256.h>
 #include <esp_heap_caps.h>
+#include <esp_ota_ops.h>
 
 #include <cctype>
 #include <cstring>
+
+// Override Arduino-ESP32's weak C hook so initArduino() does not mark a newly
+// flashed OTA image valid before setup() and core startup checks complete.
+extern "C" bool verifyRollbackLater() {
+    return true;
+}
 
 namespace ota_update {
 namespace {
@@ -270,6 +277,48 @@ void init() {
     current_state = OTAState::IDLE;
     download_progress = 0;
     error_message[0] = '\0';
+}
+
+bool g_pending_verify_checked = false;
+bool g_pending_verify_cached = false;
+
+bool is_pending_verify() {
+    if (!g_pending_verify_checked) {
+        g_pending_verify_checked = true;
+        g_pending_verify_cached = false;
+        const esp_partition_t *running = esp_ota_get_running_partition();
+        if (running) {
+            esp_ota_img_states_t state = ESP_OTA_IMG_UNDEFINED;
+            if (esp_ota_get_state_partition(running, &state) == ESP_OK) {
+                g_pending_verify_cached = (state == ESP_OTA_IMG_PENDING_VERIFY);
+            }
+        }
+    }
+    return g_pending_verify_cached;
+}
+
+bool mark_app_valid() {
+    if (!is_pending_verify()) {
+        return true;
+    }
+    const esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err != ESP_OK) {
+        Serial.printf("[OTA][ROLLBACK] mark valid failed: %s\n", esp_err_to_name(err));
+        return false;
+    }
+    g_pending_verify_cached = false;
+    Serial.println("[OTA][ROLLBACK] Firmware verified and marked valid; rollback cancelled.");
+    return true;
+}
+
+void rollback_and_reboot(const char *reason) {
+    Serial.printf("[OTA][ROLLBACK] Fatal startup error: %s\n", reason ? reason : "unspecified");
+    if (is_pending_verify()) {
+        const esp_err_t err = esp_ota_mark_app_invalid_rollback_and_reboot();
+        Serial.printf("[OTA][ROLLBACK] rollback call returned unexpectedly: %s\n", esp_err_to_name(err));
+    }
+    delay(200);
+    ESP.restart();
 }
 
 bool check_for_update(FirmwareInfo &info) {

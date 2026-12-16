@@ -1,4 +1,5 @@
 #include <Arduino.h>
+#include <esp_task_wdt.h>
 #include <lvgl.h>
 
 #include "config.h"
@@ -20,6 +21,8 @@ static lv_color_t *buf1 = nullptr;
 static lv_color_t *buf2 = nullptr;
 
 static float current_brightness = 1.0f;
+static bool g_ota_wdt_active = false;
+static constexpr uint32_t OTA_VERIFY_WDT_TIMEOUT_S = 30;
 
 static void log_boot_identity() {
     Serial.printf("[FW] Boot version=%s built=%s %s\n", FIRMWARE_VERSION, __DATE__, __TIME__);
@@ -95,6 +98,21 @@ void setup() {
     Serial.begin(115200);
     log_boot_identity();
 
+    if (ota_update::is_pending_verify()) {
+        const esp_err_t wdt_init_err = esp_task_wdt_init(OTA_VERIFY_WDT_TIMEOUT_S, true);
+        if (wdt_init_err != ESP_OK) {
+            Serial.printf("[OTA][ROLLBACK] TWDT init returned: %s\n", esp_err_to_name(wdt_init_err));
+        }
+        const esp_err_t wdt_add_err = esp_task_wdt_add(nullptr);
+        if (wdt_add_err == ESP_OK) {
+            g_ota_wdt_active = true;
+            Serial.printf("[OTA][ROLLBACK] Pending verify active; %us WDT armed on loopTask.\n",
+                          static_cast<unsigned int>(OTA_VERIFY_WDT_TIMEOUT_S));
+        } else {
+            Serial.printf("[OTA][ROLLBACK] TWDT add failed: %s\n", esp_err_to_name(wdt_add_err));
+        }
+    }
+
     ledcSetup(PWM_CHANNEL, PWM_FREQ, PWM_RESOLUTION);
     ledcAttachPin(BACKLIGHT_PIN, PWM_CHANNEL);
     // Keep backlight off until startup flow begins.
@@ -113,10 +131,7 @@ void setup() {
     ));
 
     if (!buf1 || !buf2) {
-        Serial.println("LVGL buffer allocation failed.");
-        while (true) {
-            delay(1000);
-        }
+        ota_update::rollback_and_reboot("LVGL buffer allocation failed");
     }
 
     lv_disp_draw_buf_init(&draw_buf, buf1, buf2, DRAW_BUF_SIZE);
@@ -140,6 +155,15 @@ void setup() {
 }
 
 void loop() {
+    if (g_ota_wdt_active) {
+        if (ota_update::is_pending_verify()) {
+            esp_task_wdt_reset();
+        } else {
+            esp_task_wdt_delete(nullptr);
+            g_ota_wdt_active = false;
+            Serial.println("[OTA][ROLLBACK] Verification WDT disarmed.");
+        }
+    }
     app_logic_update();
     lv_timer_handler();
     delay(5);

@@ -37,6 +37,8 @@ constexpr uint32_t STARTUP_STEP_INTERVAL_MS = 350;
 constexpr uint32_t CLOCK_REFRESH_INTERVAL_MS = 1000;
 constexpr uint32_t INPUT_RESUME_AFTER_PTT_MS = 500;
 constexpr uint32_t OTA_CHECK_INTERVAL_MS = 3600000;  // 1小时检查一次
+constexpr uint32_t OTA_VERIFY_STABLE_MS = 20000;
+constexpr uint32_t OTA_VERIFY_RETRY_MS = 2000;
 // HTTPS checks include TLS entropy/handshake work and configuration buffers.
 constexpr uint32_t OTA_CHECK_TASK_STACK_BYTES = 16384;
 constexpr size_t STARTUP_STEP_COUNT = 6;
@@ -81,6 +83,9 @@ bool ota_waiting_for_wifi_logged = false;
 bool ota_waiting_for_initial_delay_logged = false;
 bool ota_auto_check_disabled_logged = false;
 bool ota_check_in_progress_logged = false;
+bool ota_pending_verify = false;
+uint32_t ota_verify_started_at_ms = 0;
+uint32_t ota_verify_next_retry_at_ms = 0;
 
 void reconcile_pending_ota_state_on_boot(device_config::OTAConfig &config) {
     if (!config.has_pending_update || config.available_version[0] == '\0') {
@@ -452,6 +457,13 @@ void enter_main_screen() {
     connectivity_manager_on_main_screen_enter();
     net_audio_link_on_main_screen_enter();
 
+    if (ota_pending_verify && ota_verify_started_at_ms == 0) {
+        ota_verify_started_at_ms = millis();
+        ota_verify_next_retry_at_ms = 0;
+        Serial.printf("[OTA][ROLLBACK] Main screen ready; confirming firmware after %lu ms.\n",
+                      static_cast<unsigned long>(OTA_VERIFY_STABLE_MS));
+    }
+
     Serial.println("Boot sequence finished. Main screen loaded.");
 }
 
@@ -634,9 +646,16 @@ void app_logic_init() {
     ota_waiting_for_initial_delay_logged = false;
     ota_auto_check_disabled_logged = false;
     ota_check_in_progress_logged = false;
+    ota_pending_verify = ota_update::is_pending_verify();
+    ota_verify_started_at_ms = 0;
+    ota_verify_next_retry_at_ms = 0;
     refresh_time_widgets(true);
-    if (auto_start_enabled) {
-        Serial.println("Auto-start is enabled. Starting boot sequence.");
+    if (auto_start_enabled || ota_pending_verify) {
+        if (ota_pending_verify && !auto_start_enabled) {
+            Serial.println("[OTA][ROLLBACK] Pending verification detected; auto-starting boot self-check.");
+        } else {
+            Serial.println("Auto-start is enabled. Starting boot sequence.");
+        }
         start_boot_sequence(millis());
         return;
     }
@@ -646,6 +665,17 @@ void app_logic_init() {
 
 void app_logic_update() {
     const uint32_t now_ms = millis();
+    if (ota_pending_verify && ota_verify_started_at_ms != 0 &&
+        (now_ms - ota_verify_started_at_ms) >= OTA_VERIFY_STABLE_MS &&
+        (ota_verify_next_retry_at_ms == 0 || static_cast<int32_t>(now_ms - ota_verify_next_retry_at_ms) >= 0)) {
+        if (ota_update::mark_app_valid()) {
+            ota_pending_verify = false;
+            ota_verify_started_at_ms = 0;
+            ota_verify_next_retry_at_ms = 0;
+        } else {
+            ota_verify_next_retry_at_ms = now_ms + OTA_VERIFY_RETRY_MS;
+        }
+    }
     update_startup_sequence(now_ms);
     refresh_time_widgets(false);
     check_ota_update_if_needed(now_ms);

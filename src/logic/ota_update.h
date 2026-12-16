@@ -29,6 +29,9 @@ struct FirmwareInfo {
 };
 
 void init();
+bool is_pending_verify();
+bool mark_app_valid();
+void rollback_and_reboot(const char *reason);
 bool check_for_update(FirmwareInfo &info);
 bool start_update(const char *url, const char *expected_hash, const char *expected_hash_algorithm = nullptr);
 OTAState get_state();

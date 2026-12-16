@@ -76,6 +76,12 @@ constexpr uint32_t AUTH_TIMEOUT_MS = 3000;
 constexpr uint8_t AUTH_RETRY_LIMIT = 3;
 constexpr uint32_t HEARTBEAT_INTERVAL_MS = 5000;
 constexpr uint32_t HEARTBEAT_REPLY_TIMEOUT_MS = 20000;
+constexpr uint8_t HB_TIMEOUT_WIFI_RECONNECT_THRESHOLD = 3;
+constexpr uint8_t DISCOVER_FAIL_WIFI_RECONNECT_THRESHOLD = 6;
+constexpr uint32_t WIFI_RECONNECT_COOLDOWN_MS = 5UL * 60UL * 1000UL;
+constexpr uint32_t IDLE_SESSION_REFRESH_MIN_MS = 6UL * 60UL * 60UL * 1000UL;
+constexpr uint32_t IDLE_SESSION_REFRESH_JITTER_MS = 30UL * 60UL * 1000UL;
+constexpr uint8_t OPUS_CONSECUTIVE_DECODE_FAIL_RESET = 5;
 constexpr uint32_t CONFIG_SYNC_RETRY_MS = 1000;
 constexpr uint32_t VOICE_TX_TIMEOUT_MS = 600;
 constexpr uint32_t VOICE_BRIDGE_PTT_SETTLE_MS = 20;
@@ -212,6 +218,11 @@ LinkState g_state = LinkState::IDLE;
 uint32_t g_next_action_at_ms = 0;
 uint32_t g_last_heartbeat_at_ms = 0;
 uint32_t g_last_heartbeat_reply_at_ms = 0;
+uint32_t g_next_session_refresh_at_ms = 0;
+uint8_t g_consecutive_hb_timeouts = 0;
+uint8_t g_recover_discover_failures = 0;
+bool g_hb_timeout_recovery_pending = false;
+uint32_t g_last_wifi_reconnect_at_ms = 0;
 uint8_t g_auth_retry = 0;
 bool g_radio_config_sync_pending = false;
 uint32_t g_next_radio_config_sync_at_ms = 0;
@@ -223,6 +234,7 @@ bool g_udp_open = false;
 IPAddress g_server_ip;
 uint16_t g_server_port = 0;
 uint16_t g_local_port = 0;
+uint16_t g_last_local_port = 0;
 
 // API is the source of truth for the site's current UDP address.
 access_point::Endpoint g_active_ap = {};
@@ -250,6 +262,8 @@ uint32_t g_last_i2s_fail_log_at_ms = 0;
 uint32_t g_last_i2s_read_fail_log_at_ms = 0;
 uint32_t g_last_encode_fail_log_at_ms = 0;
 uint32_t g_last_udp_send_fail_log_at_ms = 0;
+uint32_t g_last_udp_mismatch_log_at_ms = 0;
+uint8_t g_consecutive_decode_fails = 0;
 uint32_t g_rf_capture_block_until_ms = 0;
 uint32_t g_rf_capture_sql_quiet_since_ms = 0;
 bool g_rf_capture_wait_sql_clear = false;
@@ -1143,11 +1157,36 @@ void reset_tx_audio_merge() {
     g_tx_capture_accum_bytes = 0;
 }
 
+void schedule_next_session_refresh(uint32_t now_ms) {
+    const uint32_t jitter_ms = esp_random() % (IDLE_SESSION_REFRESH_JITTER_MS + 1U);
+    uint32_t next_ms = now_ms + IDLE_SESSION_REFRESH_MIN_MS + jitter_ms;
+    if (next_ms == 0) {
+        next_ms = 1;
+    }
+    g_next_session_refresh_at_ms = next_ms;
+}
+
+void reset_opus_decoder_state(const char *reason) {
+    if (!g_opus_decoder) {
+        return;
+    }
+    const int ret = opus_decoder_ctl(g_opus_decoder, OPUS_RESET_STATE);
+    g_consecutive_decode_fails = 0;
+    if (ret != OPUS_OK) {
+        Serial.printf("[NET][AUDIO] opus decoder reset failed (%s): ret=%d\n",
+                      reason ? reason : "unspecified",
+                      ret);
+    }
+}
+
 void close_udp_session() {
     stop_voice_bridge();
     stop_active_ap_rtt_probe();
     if (g_udp_open) {
         g_udp.stop();
+    }
+    if (g_local_port != 0) {
+        g_last_local_port = g_local_port;
     }
     g_udp_open = false;
     g_server_ip = IPAddress();
@@ -1156,6 +1195,7 @@ void close_udp_session() {
     g_auth_retry = 0;
     g_last_heartbeat_at_ms = 0;
     g_last_heartbeat_reply_at_ms = 0;
+    g_next_session_refresh_at_ms = 0;
     memset(&g_audio_rx_stats, 0, sizeof(g_audio_rx_stats));
     memset(&g_audio_tx_stats, 0, sizeof(g_audio_tx_stats));
     g_last_audio_stats_log_at_ms = 0;
@@ -1165,6 +1205,8 @@ void close_udp_session() {
     g_last_i2s_read_fail_log_at_ms = 0;
     g_last_encode_fail_log_at_ms = 0;
     g_last_udp_send_fail_log_at_ms = 0;
+    g_last_udp_mismatch_log_at_ms = 0;
+    reset_opus_decoder_state("session_close");
     reset_tx_audio_merge();
     clear_rf_capture_suppression();
 }
@@ -1430,7 +1472,14 @@ bool resolve_and_open_udp() {
         return true;
     }
 
-    g_local_port = static_cast<uint16_t>(30000U + (esp_random() % 20000U));
+    uint16_t next_port = 0;
+    for (uint8_t attempt = 0; attempt < 4; ++attempt) {
+        next_port = static_cast<uint16_t>(30000U + (esp_random() % 20000U));
+        if (next_port != g_last_local_port) {
+            break;
+        }
+    }
+    g_local_port = next_port;
     if (!g_udp.begin(g_local_port)) {
         Serial.printf("[NET] udp begin failed on local port %u\n", static_cast<unsigned int>(g_local_port));
         g_local_port = 0;
@@ -1977,6 +2026,9 @@ bool handle_heartbeat_packet(const DraPacketHeader &header, const uint8_t *data,
             on_authenticated(header);
         } else {
             g_last_heartbeat_reply_at_ms = millis();
+            g_consecutive_hb_timeouts = 0;
+            g_hb_timeout_recovery_pending = false;
+            g_recover_discover_failures = 0;
             maybe_store_call_sign(header.call_sign);
         }
         return true;
@@ -2194,15 +2246,23 @@ bool decode_and_play_frame(const uint8_t *frame, size_t frame_len) {
 
     if (decoded_samples <= 0) {
         ++g_audio_rx_stats.decode_fail;
+        if (g_consecutive_decode_fails < 255) {
+            ++g_consecutive_decode_fails;
+        }
         const uint32_t now = millis();
         if ((now - g_last_decode_fail_log_at_ms) >= AUDIO_ERROR_LOG_INTERVAL_MS) {
             g_last_decode_fail_log_at_ms = now;
-            Serial.printf("[NET][AUDIO] opus decode failed: ret=%d frame_len=%u\n",
+            Serial.printf("[NET][AUDIO] opus decode failed: ret=%d frame_len=%u streak=%u\n",
                           decoded_samples,
-                          static_cast<unsigned int>(frame_len));
+                          static_cast<unsigned int>(frame_len),
+                          static_cast<unsigned int>(g_consecutive_decode_fails));
+        }
+        if (g_consecutive_decode_fails >= OPUS_CONSECUTIVE_DECODE_FAIL_RESET) {
+            reset_opus_decoder_state("decode_fail_streak");
         }
         return false;
     }
+    g_consecutive_decode_fails = 0;
 
     // In-place mono->stereo expansion on the shared RT PCM workspace.
     for (int i = decoded_samples - 1; i >= 0; --i) {
@@ -2278,6 +2338,10 @@ void on_authenticated(const DraPacketHeader &header) {
     g_auth_retry = 0;
     g_last_heartbeat_at_ms = millis();
     g_last_heartbeat_reply_at_ms = g_last_heartbeat_at_ms;
+    g_consecutive_hb_timeouts = 0;
+    g_hb_timeout_recovery_pending = false;
+    g_recover_discover_failures = 0;
+    schedule_next_session_refresh(g_last_heartbeat_at_ms);
     if (!g_audio_ready) {
         Serial.printf("[NET][AUDIO] warning: audio chain degraded i2c=%d codec=%d i2s=%d opus=%d\n",
                       g_i2c_ready ? 1 : 0,
@@ -2373,8 +2437,22 @@ void poll_udp_packets() {
         }
 
         const int read_len = g_udp.read(g_rt_packet_buffer, packet_size);
-        if (read_len > 0 && remote_ip == g_server_ip && remote_port == g_server_port) {
-            process_udp_packet(g_rt_packet_buffer, static_cast<size_t>(read_len));
+        if (read_len > 0) {
+            if (remote_ip == g_server_ip && remote_port == g_server_port) {
+                process_udp_packet(g_rt_packet_buffer, static_cast<size_t>(read_len));
+            } else {
+                const uint32_t now = millis();
+                if (g_last_udp_mismatch_log_at_ms == 0 ||
+                    (now - g_last_udp_mismatch_log_at_ms) >= AUDIO_ERROR_LOG_INTERVAL_MS) {
+                    g_last_udp_mismatch_log_at_ms = now;
+                    Serial.printf("[NET][UDP] ignored packet from %s:%u (expected %s:%u len=%d)\n",
+                                  remote_ip.toString().c_str(),
+                                  static_cast<unsigned int>(remote_port),
+                                  g_server_ip.toString().c_str(),
+                                  static_cast<unsigned int>(g_server_port),
+                                  read_len);
+                }
+            }
         }
     }
 }
@@ -2385,7 +2463,7 @@ void update_state_machine() {
     }
 
     const uint32_t now = millis();
-    if (g_config_sync_visible && g_config_sync_hide_at_ms != 0 && now >= g_config_sync_hide_at_ms) {
+    if (g_config_sync_visible && g_config_sync_hide_at_ms != 0 && time_reached(now, g_config_sync_hide_at_ms)) {
         hide_config_sync_widget();
     }
 
@@ -2393,6 +2471,9 @@ void update_state_machine() {
     if (!has_wifi_link()) {
         stop_voice_bridge();
         close_udp_session();
+        g_consecutive_hb_timeouts = 0;
+        g_hb_timeout_recovery_pending = false;
+        g_recover_discover_failures = 0;
         if (g_state != LinkState::WAIT_WIFI) {
             enter_state(LinkState::WAIT_WIFI, 500);
         }
@@ -2489,9 +2570,27 @@ void update_state_machine() {
 
         case LinkState::DISCOVER_FETCH:
             if (begin_access_point_discovery()) {
+                g_recover_discover_failures = 0;
                 enter_state(LinkState::RESOLVE_SERVER, 0);
             } else {
-                enter_state(LinkState::DISCOVER_FETCH, HTTP_RETRY_MS);
+                if (g_hb_timeout_recovery_pending && g_recover_discover_failures < 255) {
+                    ++g_recover_discover_failures;
+                }
+                const bool cooldown_ready =
+                    g_last_wifi_reconnect_at_ms == 0 ||
+                    (now - g_last_wifi_reconnect_at_ms) >= WIFI_RECONNECT_COOLDOWN_MS;
+                if (g_hb_timeout_recovery_pending &&
+                    g_recover_discover_failures >= DISCOVER_FAIL_WIFI_RECONNECT_THRESHOLD &&
+                    cooldown_ready) {
+                    g_consecutive_hb_timeouts = 0;
+                    g_hb_timeout_recovery_pending = false;
+                    g_recover_discover_failures = 0;
+                    g_last_wifi_reconnect_at_ms = now;
+                    connectivity_manager_request_reconnect("discovery failed after heartbeat timeout");
+                    enter_state(LinkState::WAIT_WIFI, 1000);
+                } else {
+                    enter_state(LinkState::DISCOVER_FETCH, HTTP_RETRY_MS);
+                }
             }
             break;
 
@@ -2529,7 +2628,47 @@ void update_state_machine() {
 
         case LinkState::RUNNING:
             if ((now - g_last_heartbeat_reply_at_ms) >= HEARTBEAT_REPLY_TIMEOUT_MS) {
-                Serial.println("[NET][HB] reply timeout, refreshing UDP endpoint from API.");
+                if (g_consecutive_hb_timeouts < 255) {
+                    ++g_consecutive_hb_timeouts;
+                }
+                g_hb_timeout_recovery_pending = true;
+                Serial.printf("[NET][HB] reply timeout #%u local=%u server=%s:%u rssi=%ld heap=%u p5=%lu p6=%lu ok=%lu dec_fail=%lu i2s_fail=%lu editing_drop=%lu\n",
+                              static_cast<unsigned int>(g_consecutive_hb_timeouts),
+                              static_cast<unsigned int>(g_local_port),
+                              g_server_ip.toString().c_str(),
+                              static_cast<unsigned int>(g_server_port),
+                              static_cast<long>(WiFi.RSSI()),
+                              static_cast<unsigned int>(ESP.getFreeHeap()),
+                              static_cast<unsigned long>(g_audio_rx_stats.packets_type5),
+                              static_cast<unsigned long>(g_audio_rx_stats.packets_type6),
+                              static_cast<unsigned long>(g_audio_rx_stats.decoded_frames_ok),
+                              static_cast<unsigned long>(g_audio_rx_stats.decode_fail),
+                              static_cast<unsigned long>(g_audio_rx_stats.i2s_fail),
+                              static_cast<unsigned long>(g_audio_rx_stats.editing_drop));
+                close_udp_session();
+                const bool cooldown_ready =
+                    g_last_wifi_reconnect_at_ms == 0 ||
+                    (now - g_last_wifi_reconnect_at_ms) >= WIFI_RECONNECT_COOLDOWN_MS;
+                if (g_consecutive_hb_timeouts >= HB_TIMEOUT_WIFI_RECONNECT_THRESHOLD && cooldown_ready) {
+                    g_consecutive_hb_timeouts = 0;
+                    g_hb_timeout_recovery_pending = false;
+                    g_recover_discover_failures = 0;
+                    g_last_wifi_reconnect_at_ms = now;
+                    connectivity_manager_request_reconnect("repeated heartbeat timeout");
+                    enter_state(LinkState::WAIT_WIFI, 1000);
+                } else {
+                    enter_state(LinkState::DISCOVER_FETCH, 0);
+                }
+                break;
+            }
+            if (g_next_session_refresh_at_ms != 0 &&
+                time_reached(now, g_next_session_refresh_at_ms) &&
+                g_voice_state == VoiceBridgeState::IDLE &&
+                !sa818_is_rx() &&
+                !edit_controller_is_editing() &&
+                !g_radio_config_sync_pending) {
+                Serial.printf("[NET][HB] scheduled idle UDP session refresh (prev_local=%u)\n",
+                              static_cast<unsigned int>(g_local_port));
                 close_udp_session();
                 enter_state(LinkState::DISCOVER_FETCH, 0);
                 break;

@@ -793,6 +793,14 @@ void stop_softap_internal() {
     Serial.println("[SoftAP] Stopped.");
 }
 
+bool time_reached(uint32_t now_ms, uint32_t target_ms) {
+    return static_cast<int32_t>(now_ms - target_ms) >= 0;
+}
+
+bool elapsed_reached(uint32_t now_ms, uint32_t since_ms, uint32_t duration_ms) {
+    return static_cast<int32_t>(now_ms - since_ms) >= static_cast<int32_t>(duration_ms);
+}
+
 void schedule_wifi_retry(uint32_t delay_ms) {
     g_wifi_attempt_active = false;
     g_wifi_next_retry_at_ms = millis() + delay_ms;
@@ -940,10 +948,10 @@ void connectivity_manager_on_main_screen_enter() {
 void connectivity_manager_update() {
     if (!g_manager_initialized) return;
 
-    const uint32_t now_ms = millis();
+    uint32_t now_ms = millis();
 
     // Restart timer
-    if (g_restarting && now_ms >= g_restart_at_ms) {
+    if (g_restarting && time_reached(now_ms, g_restart_at_ms)) {
         Serial.println("[SYSTEM] Rebooting now...");
         ESP.restart();
     }
@@ -955,6 +963,10 @@ void connectivity_manager_update() {
     if (g_softap_enabled) {
         g_dns_server.processNextRequest();
     }
+
+    // Refresh timestamp after command/DNS work so newly started connect attempts
+    // cannot compare an older now_ms against g_wifi_attempt_started_at_ms.
+    now_ms = millis();
 
     // Event: Wi-Fi STA Connected
     if (g_evt_wifi_connected) {
@@ -994,7 +1006,7 @@ void connectivity_manager_update() {
     }
 
     // Deferred stop requested by the portal or settings; let the HTTP response leave first.
-    if (g_deferred_softap_stop_at_ms != 0 && now_ms >= g_deferred_softap_stop_at_ms) {
+    if (g_deferred_softap_stop_at_ms != 0 && time_reached(now_ms, g_deferred_softap_stop_at_ms)) {
         bool can_stop = false;
         if (g_command_mutex && xSemaphoreTake(g_command_mutex, 0) == pdTRUE) {
             can_stop = g_active_http_requests == 0 && !g_pending_command_ready;
@@ -1010,15 +1022,15 @@ void connectivity_manager_update() {
 
     // Auto-close SoftAP after timer expires
     if (g_softap_enabled && !g_softap_manual && g_softap_stop_at_ms != 0 &&
-        now_ms >= g_softap_stop_at_ms) {
+        time_reached(now_ms, g_softap_stop_at_ms)) {
         g_softap_stop_at_ms = 0;
         request_softap_stop();
     }
 
     // Wi-Fi Connection Timeout & Retry Scheduler
-    if (g_wifi_attempt_active && (now_ms - g_wifi_attempt_started_at_ms) >= WIFI_CONNECT_TIMEOUT_MS) {
+    if (g_wifi_attempt_active && elapsed_reached(now_ms, g_wifi_attempt_started_at_ms, WIFI_CONNECT_TIMEOUT_MS)) {
         handle_wifi_failure("connection timeout");
-    } else if (!g_wifi_attempt_active && g_wifi_next_retry_at_ms != 0 && now_ms >= g_wifi_next_retry_at_ms) {
+    } else if (!g_wifi_attempt_active && g_wifi_next_retry_at_ms != 0 && time_reached(now_ms, g_wifi_next_retry_at_ms)) {
         begin_wifi_connect_attempt(g_wifi_active_profile_index);
     }
 

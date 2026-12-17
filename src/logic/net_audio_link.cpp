@@ -1061,6 +1061,10 @@ bool time_reached(uint32_t now_ms, uint32_t target_ms) {
     return target_ms == 0 || static_cast<int32_t>(now_ms - target_ms) >= 0;
 }
 
+bool elapsed_reached(uint32_t now_ms, uint32_t since_ms, uint32_t duration_ms) {
+    return static_cast<int32_t>(now_ms - since_ms) >= static_cast<int32_t>(duration_ms);
+}
+
 void set_rf_capture_adc_muted(bool mute) {
     if (!g_codec_ready || g_rf_capture_adc_muted == mute) {
         return;
@@ -2020,15 +2024,19 @@ void handle_heartbeat_reject(uint8_t status, const uint8_t *data, size_t data_le
     on_auth_failed();
 }
 
+void mark_server_response_received() {
+    g_last_heartbeat_reply_at_ms = millis();
+    g_consecutive_hb_timeouts = 0;
+    g_hb_timeout_recovery_pending = false;
+    g_recover_discover_failures = 0;
+}
+
 bool handle_heartbeat_packet(const DraPacketHeader &header, const uint8_t *data, size_t data_len) {
     if (header.call_sign[0] != '\0') {
         if (g_state == LinkState::UDP_AUTH_WAIT) {
             on_authenticated(header);
         } else {
-            g_last_heartbeat_reply_at_ms = millis();
-            g_consecutive_hb_timeouts = 0;
-            g_hb_timeout_recovery_pending = false;
-            g_recover_discover_failures = 0;
+            mark_server_response_received();
             maybe_store_call_sign(header.call_sign);
         }
         return true;
@@ -2366,14 +2374,24 @@ void process_udp_packet(const uint8_t *packet, size_t packet_len) {
         return;
     }
 
-    if (g_state == LinkState::UDP_AUTH_WAIT &&
-        (header.type == TYPE_OPUS_16K || header.type == TYPE_SERVER_VOICE || header.type == TYPE_CONFIG)) {
+    const bool is_server_session_packet =
+        header.type == TYPE_OPUS_16K ||
+        header.type == TYPE_SERVER_VOICE ||
+        header.type == TYPE_CONFIG;
+    if (!is_server_session_packet) {
+        return;
+    }
+
+    if (g_state == LinkState::UDP_AUTH_WAIT) {
         on_authenticated(header);
     }
 
-    if (g_state != LinkState::RUNNING && g_state != LinkState::UDP_AUTH_WAIT) {
+    if (g_state != LinkState::RUNNING) {
         return;
     }
+
+    // Any valid authenticated packet from the active server proves downlink liveness.
+    mark_server_response_received();
 
     if (header.type == TYPE_CONFIG) {
         maybe_store_call_sign(header.call_sign);
@@ -2462,7 +2480,7 @@ void update_state_machine() {
         return;
     }
 
-    const uint32_t now = millis();
+    uint32_t now = millis();
     if (g_config_sync_visible && g_config_sync_hide_at_ms != 0 && time_reached(now, g_config_sync_hide_at_ms)) {
         hide_config_sync_widget();
     }
@@ -2488,14 +2506,18 @@ void update_state_machine() {
         maybe_log_audio_stats();
     }
 
+    // Refresh timestamp after packet/audio work: poll_udp_packets() can block in
+    // opus_decode/i2s_write and update g_last_heartbeat_reply_at_ms with a newer millis().
+    now = millis();
     if (g_state == LinkState::RUNNING) {
         update_active_access_point_rtt(now);
         maybe_send_pending_radio_config();
+        now = millis();
     }
 
     if (!time_reached(now, g_next_action_at_ms)) {
         if (g_state == LinkState::RUNNING &&
-            (now - g_last_heartbeat_at_ms) >= HEARTBEAT_INTERVAL_MS) {
+            elapsed_reached(now, g_last_heartbeat_at_ms, HEARTBEAT_INTERVAL_MS)) {
             if (send_heartbeat_packet()) {
                 g_last_heartbeat_at_ms = now;
             }
@@ -2627,7 +2649,7 @@ void update_state_machine() {
             break;
 
         case LinkState::RUNNING:
-            if ((now - g_last_heartbeat_reply_at_ms) >= HEARTBEAT_REPLY_TIMEOUT_MS) {
+            if (elapsed_reached(now, g_last_heartbeat_reply_at_ms, HEARTBEAT_REPLY_TIMEOUT_MS)) {
                 if (g_consecutive_hb_timeouts < 255) {
                     ++g_consecutive_hb_timeouts;
                 }
@@ -2673,7 +2695,7 @@ void update_state_machine() {
                 enter_state(LinkState::DISCOVER_FETCH, 0);
                 break;
             }
-            if ((now - g_last_heartbeat_at_ms) >= HEARTBEAT_INTERVAL_MS) {
+            if (elapsed_reached(now, g_last_heartbeat_at_ms, HEARTBEAT_INTERVAL_MS)) {
                 if (send_heartbeat_packet()) {
                     g_last_heartbeat_at_ms = now;
                 }
